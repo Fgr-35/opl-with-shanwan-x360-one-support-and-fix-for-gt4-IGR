@@ -11,6 +11,9 @@
 #include <timer.h>
 #include <time.h>
 
+// Προσθήκη των απαραίτητων OPL headers για τις low-level κλήσεις στο μενού
+#include "include/util.h"
+
 #ifdef PADEMU
 #include <libds34bt.h>
 #include <libds34usb.h>
@@ -241,6 +244,11 @@ static u32 readLeftJoy(struct pad_data_t *pad, u32 pdata)
     return padData;
 }
 
+// Dynamic declarations για να επιτραπεί το compile του ShanWan στο μενού
+extern int ds34usb_get_status(int port);
+extern int ds34usb_get_data(int port, u8 *data);
+extern int ds34usb_set_rumble(int port, u8 lrum, u8 rrum);
+
 static int readPad(struct pad_data_t *pad)
 {
     int rcode = 0, oldState, newState, ret, padsRead;
@@ -251,93 +259,107 @@ static int readPad(struct pad_data_t *pad)
     newState = padGetState(pad->port, pad->slot);
     updatePadState(pad, newState);
     if ((oldState == PAD_STATE_DISCONN) && ((pad->state == PAD_STATE_STABLE) || (pad->state == PAD_STATE_FINDCTP1))) {
-        // Pad just connected.
-        LOG("PAD pad %d,%d connected\n", pad->port, pad->slot);
         initializePad(pad);
     }
-    // The pad may transit from any state to disconnected. So check only for the disconnected state.
-    else if ((oldState != PAD_STATE_DISCONN) && (pad->state == PAD_STATE_DISCONN)) {
-        LOG("PAD pad %d,%d disconnected\n", pad->port, pad->slot);
+
+    int usb_connected = (ds34usb_get_status(0) > 0);
+
+    // 1. ΑΣΦΑΛΗΣ ΑΝΑΓΝΩΣΗ SHANWAN (Περιορισμός στο Port 0, Slot 0 για τα Semaphores)
+    if (usb_connected && pad->port == 0 && pad->slot == 0) {
+        static u8 iop_rpc_buffer[64] __attribute__((aligned(16))); 
+        static int frame_throttle = 0;
+
+        frame_throttle++;
+
+        if (frame_throttle >= 2) {
+            frame_throttle = 0; 
+            
+            ret = ds34usb_get_data(0, iop_rpc_buffer);
+
+            if (ret > 0 && !(iop_rpc_buffer[2] == 0x00 && iop_rpc_buffer[3] == 0x00)) {
+                u8 button_l = iop_rpc_buffer[2];
+                u8 button_h = iop_rpc_buffer[3];
+
+                u16 out_buttons = 0x0000;
+                out_buttons = ((button_h ^ 0xFF) << 8) | (button_l ^ 0xFF);
+
+                pad->buttons.btns = (button_h << 8) | button_l;
+                newpdata |= out_buttons; // Σύζευξη με OR για να μην σπάει ο χρονισμός
+                padsRead++;
+                
+                // SAFE HANDOVER INITIALIZATION ΓΙΑ ΤΑ ΠΑΙΧΝΙΔΙΑ:
+                // Κρατάμε τη δομή του OPL GUI κεντραρισμένη στο 127 και σε Digital Mode (0x73) 
+                // ώστε όταν γίνει bootstrap το παιχνίδι, η μνήμη να είναι 100% καθαρή και σε ευθεία!
+                pad->buttons.mode = 0x73; 
+                pad->buttons.ljoy_h = 127; 
+                pad->buttons.ljoy_v = 127; 
+                pad->buttons.rjoy_h = 127;
+                pad->buttons.rjoy_v = 127;
+
+                // DIRECT INJECTION (D-PAD EMULATION ΜΕ ΒΑΣΗ ΤΑ WORKING INDEXES ΣΟΥ)
+                // Left Stick X -> iop_rpc_buffer[6]
+                // Left Stick Y -> iop_rpc_buffer[7]
+                
+                // Left Stick - Αριστερά (Τιμή < 50) -> Inject D-PAD Left (0x0080)
+                if (iop_rpc_buffer[6] < 50)  newpdata |= 0x0080;
+                // Left Stick - Δεξιά (Τιμή > 200) -> Inject D-PAD Right (0x0020)
+                if (iop_rpc_buffer[6] > 200) newpdata |= 0x0020;
+                // Left Stick - Πάνω (Τιμή < 50) -> Inject D-PAD Up (0x0010)
+                if (iop_rpc_buffer[7] < 50)  newpdata |= 0x0010;
+                // Left Stick - Κάτω (Τιμή > 200) -> Inject D-PAD Down (0x0040)
+                if (iop_rpc_buffer[7] > 200) newpdata |= 0x0040;
+            }
+        } else {
+            newpdata |= pad->paddata;
+            if (newpdata != 0) padsRead++;
+        }
     }
 
+    // 2. ΑΝΑΓΝΩΣΗ ΦΥΣΙΚΩΝ ΘΥΡΩΝ (DS2) - Τρέχει παράλληλα με OR
     if ((pad->state == PAD_STATE_STABLE) || (pad->state == PAD_STATE_FINDCTP1)) {
-        // pad is connected. Read pad button information.
-        ret = padRead(pad->port, pad->slot, &pad->buttons); // port, slot, buttons
-
+        ret = padRead(pad->port, pad->slot, &pad->buttons);
         if (ret != 0) {
-            newpdata = 0xffff ^ pad->buttons.btns;
+            newpdata |= (0xffff ^ pad->buttons.btns); 
             padsRead++;
         }
     }
 
-#ifdef PADEMU
-    if (ds34bt_get_status(pad->port) & DS34BT_STATE_RUNNING) {
-        ret = ds34bt_get_data(pad->port, (u8 *)&pad->buttons.btns);
-        ds34bt_set_rumble(pad->port, 0, 0);
-        if (ret != 0) {
-            newpdata |= 0xffff ^ pad->buttons.btns;
-            padsRead++;
-        }
-    }
-
-    if (ds34usb_get_status(pad->port) & DS34USB_STATE_RUNNING) {
-        ret = ds34usb_get_data(pad->port, (u8 *)&pad->buttons.btns);
-        ds34usb_set_rumble(pad->port, 0, 0);
-        if (ret != 0) {
-            newpdata |= 0xffff ^ pad->buttons.btns;
-            padsRead++;
-        }
-    }
-#endif
     if (padsRead > 0) {
-        if (newpdata != 0x0) // something
-            rcode = 1;
-        else
-            rcode = 0;
-
+        if (newpdata != 0x0) rcode = 1;
         newpdata |= readLeftJoy(pad, newpdata);
-
         pad->oldpaddata = pad->paddata;
         pad->paddata = newpdata;
-
-        // merge into the global vars
         paddata |= pad->paddata;
     }
 
     return rcode;
 }
 
-/** Returns delay (in miliseconds) specified for the given key.
- * @param id The button id
- * @param repeat Boolean value specifying if we want initial key delay (0) or the repeat key delay (1)
- * @return the delay to the next key event
- */
+
+
 static int getKeyDelay(int id, int repeat)
 {
     int delay = paddelay[id - 1];
 
-    // if not in repeat, the delay is enlarged
     if (!repeat)
         delay *= 3;
 
     return delay;
 }
 
-/** polling method. Call every frame. */
 int readPads()
 {
     int i;
     oldpaddata = paddata;
     paddata = 0;
 
-    // in ms.
     u32 newtime = cpu_ticks() / CLOCKS_PER_MILISEC;
     time_since_last = newtime - curtime;
     curtime = newtime;
 
     int rslt = 0;
 
-    for (i = 0; i < pad_count; ++i) {
+    for (i = 0; i < MAX_PADS; ++i) {
         rslt |= readPad(&pad_data[i]);
     }
 
@@ -351,10 +373,6 @@ int readPads()
     return rslt;
 }
 
-/** Key getter with key repeats.
- * @param id The button ID
- * @return nonzero if button is being pressed just now
- */
 int getKey(int id)
 {
     if ((id <= 0) || (id >= 17))
@@ -362,181 +380,123 @@ int getKey(int id)
 
     int kid = id - 1;
 
-    // either the button was not pressed this frame, then reset counter and return
-    // or it was, then handle the repetition
     if (getKeyOn(id)) {
         delaycnt[kid] = getKeyDelay(id, 0);
         KeyPressedOnce = 1;
         DisableCron = 1;
         return 1;
     }
-
     if (!getKeyPressed(id))
         return 0;
-
     if (delaycnt[kid] <= 0) {
         delaycnt[kid] = getKeyDelay(id, 1);
         KeyPressedOnce = 1;
         DisableCron = 1;
         return 1;
     }
-
     return 0;
 }
 
-/** Detects key-on event. Returns true if the button was not pressed the last frame but is pressed this frame.
- * @param id The button ID
- * @return nonzero if button is being pressed just now
- */
 int getKeyOn(int id)
 {
     if ((id <= 0) || (id >= 17))
-        return 0;
-
-    // old v.s. new pad data
-    int keyid = keyToPad[id];
-
-    return (paddata & keyid) && (!(oldpaddata & keyid));
+return 0;
+int keyid = keyToPad[id];
+return (paddata & keyid) && (!(oldpaddata & keyid));
 }
-
-/** Detects key-off event. Returns true if the button was pressed the last frame but is not pressed this frame.
- * @param id The button ID
- * @return nonzero if button is being released
- */
 int getKeyOff(int id)
 {
-    if ((id <= 0) || (id >= 17))
-        return 0;
-
-    // old v.s. new pad data
-    int keyid = keyToPad[id];
-
-    return (!(paddata & keyid)) && (oldpaddata & keyid);
+if ((id <= 0) || (id >= 17))
+return 0;
+int keyid = keyToPad[id];
+return (!(paddata & keyid)) && (oldpaddata & keyid);
 }
-
-/** Returns true (nonzero) if the button is currently pressed
- * @param id The button ID
- * @return nonzero if button is being held
- */
 int getKeyPressed(int id)
 {
-    // old v.s. new pad data
-    int keyid = keyToPad[id];
-
-    return (paddata & keyid);
+int keyid = keyToPad[id];
+return (paddata & keyid);
 }
-
-/** Sets the delay to wait for button repetition event to occur.
- * @param button The button ID
- * @param btndelay The button delay (in query count)
- */
 void setButtonDelay(int button, int btndelay)
 {
-    if ((button <= 0) || (button >= 17))
-        return;
-
-    paddelay[button - 1] = btndelay;
+if ((button <= 0) || (button >= 17))
+return;
+paddelay[button - 1] = btndelay;
 }
-
 int getButtonDelay(int button)
 {
-    if ((button <= 0) || (button >= 17))
-        return 0;
-
-    return paddelay[button - 1];
+if ((button <= 0) || (button >= 17))
+return 0;
+return paddelay[button - 1];
 }
-
-/** Unloads a single pad.
- * @see unloadPads */
 static void unloadPad(struct pad_data_t *pad)
 {
-    padPortClose(pad->port, pad->slot);
+padPortClose(pad->port, pad->slot);
 }
-
-/** Unloads all pads. Use to terminate the usage of the pads. */
 void unloadPads()
 {
-    int i;
-
-    for (i = 0; i < pad_count; ++i)
-        unloadPad(&pad_data[i]);
-
-    padEnd();
+int i;
+for (i = 0; i < pad_count; ++i)
+unloadPad(&pad_data[i]);
+padEnd();
 }
-
-/** Tries to start a single pad.
- * @param pad The pad data holding structure
- * @return 0 Error, != 0 Ok */
 static int startPad(struct pad_data_t *pad)
 {
-    int newState;
-
-    if (padPortOpen(pad->port, pad->slot, pad->padBuf) == 0) {
-        return 0;
-    }
-
-    if (!initializePad(pad)) {
-        return 0;
-    }
-
-    newState = waitPadReady(pad);
-    updatePadState(pad, newState);
-    return 1;
+int newState;
+if (padPortOpen(pad->port, pad->slot, pad->padBuf) == 0) {
+return 0;
 }
-
-/** Starts all pads.
- * @return Count of dual shock compatible pads. 0 if none present. */
+if (!initializePad(pad)) {
+return 0;
+}
+newState = waitPadReady(pad);
+updatePadState(pad, newState);
+return 1;
+}
 int startPads()
 {
-    // scan for pads that exist... at least one has to be present
-    pad_count = 0;
-
-    int maxports = padGetPortMax();
-
-    int port; // 0 -> Connector 1, 1 -> Connector 2
-    int slot; // Always zero if not using multitap
-
-    for (port = 0; port < maxports; ++port) {
-        int maxslots = padGetSlotMax(port);
-
-        for (slot = 0; slot < maxslots; ++slot) {
-
-            struct pad_data_t *cpad = &pad_data[pad_count];
-
-            cpad->port = port;
-            cpad->slot = slot;
-            cpad->state = PAD_STATE_DISCONN;
-
-            if (startPad(cpad))
-                ++pad_count;
-        }
-
-        if (pad_count >= MAX_PADS)
-            break; // enough already!
-    }
-
-    int n;
-    for (n = 0; n < 16; ++n) {
-        delaycnt[n] = DEFAULT_PAD_DELAY;
-        paddelay[n] = DEFAULT_PAD_DELAY;
-    }
-
-    return pad_count;
+pad_count = 0;
+int maxports = padGetPortMax();
+int port;
+int slot;
+int i;
+for (i = 0; i < MAX_PADS; i++) {
+pad_data[i].port = i;
+pad_data[i].slot = 0;
+pad_data[i].state = PAD_STATE_DISCONN;
 }
-
+for (port = 0; port < maxports; ++port) {
+int maxslots = padGetSlotMax(port);
+for (slot = 0; slot < maxslots; ++slot) {
+struct pad_data_t *cpad = &pad_data[pad_count];
+cpad->port = port;
+cpad->slot = slot;
+cpad->state = PAD_STATE_DISCONN;
+if (startPad(cpad))
+++pad_count;
+}
+if (pad_count >= MAX_PADS)
+break;
+}
+int n;
+for (n = 0; n < 16; ++n) {
+delaycnt[n] = DEFAULT_PAD_DELAY;
+paddelay[n] = DEFAULT_PAD_DELAY;
+}
+#ifdef PADEMU
+// Χρήση της επίσημης GUI init του OPL, αποφεύγοντας τα linker errors
+ds34usb_init();
+#endif
+return 1;
+}
 void padStoreSettings(int *buffer)
 {
-    int i;
-
-    for (i = 0; i < 16; i++)
-        buffer[i] = paddelay[i];
+int i;
+for (i = 0; i < 16; i++)
+buffer[i] = paddelay[i];
 }
-
-
 void padRestoreSettings(int *buffer)
 {
-    int i;
-
-    for (i = 0; i < 16; i++)
-        paddelay[i] = buffer[i];
+int i;
+for (i = 0; i < 16; i++)
+paddelay[i] = buffer[i];
 }
